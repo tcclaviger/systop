@@ -1,0 +1,12 @@
+[Unit]
+Description=systop system monitor daemon
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/systopd
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,29 @@
+name: systop
+version: '1.0.0'
+summary: Lightweight GPU/CPU/RAM/NET system monitor
+description: |
+  Terminal-based system monitor that reads directly from sysfs/procfs.
+  Supports AMD GPUs (RDNA), AMD/Intel CPUs, RAM, and network interfaces.
+  Features color themes, toggleable sections, and dynamic terminal sizing.
+  Optional turbostat integration for CPU power monitoring.
+
+grade: stable
+confinement: classic
+base: core22
+
+parts:
+  systop:
+    plugin: cmake
+    source: .
+    cmake-parameters:
+      - -DCMAKE_INSTALL_PREFIX=/usr
+    build-packages:
+      - libncurses-dev
+      - g++
+    stage-packages:
+      - libncurses6
+      - libtinfo6
+
+apps:
+  systop:
+    command: usr/bin/systop
