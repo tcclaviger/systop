@@ -1,0 +1,30 @@
+# systop — grant the collector read access to the RAPL energy counter.
+#
+# Copyright (C) 2026 Robert P. Smith <tcclaviger@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# CPU package power is derived from the powercap RAPL energy counter at
+# /sys/class/powercap/intel-rapl:*/energy_uj. The kernel ships that attribute
+# as mode 0400 owned by root, deliberately: unrestricted read access to it
+# enables the PLATYPUS power side-channel (CVE-2020-8694 on Intel,
+# CVE-2020-12912 on AMD), which can be used to recover cryptographic keys and
+# defeat KASLR by correlating energy draw with instruction sequences.
+#
+# This rule relaxes that to group-read for the dedicated "systop" system
+# account only. That account has no login shell and runs nothing but the
+# read-only collector, so the side channel stays closed to real users.
+#
+# SECURITY NOTE: adding a human user to the "systop" group re-opens PLATYPUS
+# for that user. Do not do it. Reading metrics never requires membership --
+# clients read the collector's socket, not this file, and that socket is
+# group-owned by "adm" precisely so that metric readers and counter readers
+# are separate sets of people.
+#
+# To opt out entirely, delete this file and run:
+#     udevadm control --reload && udevadm trigger --subsystem-match=powercap
+# systopd then reports power as unavailable and everything else keeps working.
+
+ACTION!="remove", SUBSYSTEM=="powercap", KERNEL=="intel-rapl:*", \
+    TEST=="/sys$devpath/energy_uj", \
+    RUN+="/usr/bin/chgrp systop /sys$devpath/energy_uj", \
+    RUN+="/usr/bin/chmod 0440 /sys$devpath/energy_uj"

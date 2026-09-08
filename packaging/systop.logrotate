@@ -1,0 +1,27 @@
+# systop — rotation for the metric log.
+#
+# Copyright (C) 2026 Robert P. Smith <tcclaviger@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Only the settings that genuinely need to differ are set here; everything else
+# (compression method, mail behaviour, default rotation policy) is inherited
+# from /etc/logrotate.conf so site-wide policy still applies. This file is a
+# conffile, so local edits survive package upgrades.
+#
+# The daemon reopens its log on SIGHUP, so `create` is used rather than
+# `copytruncate`. copytruncate has an inherent race: anything written between
+# the copy and the truncate is lost. Reopen-on-signal has no such window.
+
+/var/log/systop/metrics.log {
+    daily
+    rotate 7
+    missingok
+    notifempty
+    compress
+    delaycompress
+    su systop systop
+    create 0640 systop adm
+    postrotate
+        /usr/bin/systemctl kill --signal=HUP systopd.service 2>/dev/null || true
+    endscript
+}

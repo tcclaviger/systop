@@ -1,0 +1,204 @@
+.\" systop — manual page for systopd.
+.\"
+.\" Copyright (C) 2026 Robert P. Smith <tcclaviger@gmail.com>
+.\" SPDX-License-Identifier: GPL-2.0-or-later
+.TH SYSTOPD 8 "2026-08-07" "systop 1.1.0" "System Administration"
+.SH NAME
+systopd \- metrics collector publishing a read-only snapshot on a unix socket
+.SH SYNOPSIS
+.B systopd
+.RI [ OPTION ]...
+.SH DESCRIPTION
+.B systopd
+samples GPU, CPU, memory and network statistics from
+.I sysfs
+and
+.IR procfs ,
+and publishes them as a JSON document on a unix socket. It is the only
+component of systop that reads the system; the interactive front end
+.BR systop (1)
+consumes the socket and therefore needs no privilege of its own.
+.PP
+The socket is
+.B strictly unidirectional.
+A connecting client is never read from: no request is parsed, no command is
+accepted, and nothing a peer sends reaches any logic in the daemon. The
+snapshot is written and the connection is closed. There is consequently no
+operation for a caller to invoke, which is why access control is left entirely
+to filesystem permissions on the socket.
+.PP
+The socket is
+.BR AF_UNIX ,
+so it is reachable only from the local host. No network listener is created.
+.SH OPTIONS
+.TP
+.BR \-c ", " \-\-config " " \fIFILE\fR
+Read settings from \fIFILE\fR instead of the default files.
+.TP
+.BR \-i ", " \-\-interval " " \fISEC\fR
+Seconds between samples. Range 0.05 to 3600, default 1.0.
+.TP
+.BR \-s ", " \-\-socket " " \fIPATH\fR
+Unix socket to listen on. Default \fI/run/systop/systop.sock\fR.
+.TP
+.B \-\-socket\-mode " " \fIMODE\fR
+Octal permissions for the socket. Default 0660.
+.TP
+.B \-\-socket\-group " " \fIGROUP\fR
+Group given read access to the socket.
+.TP
+.BR \-n ", " \-\-interfaces " " \fISPEC\fR
+Interfaces to report: \fBphysical\fR, \fBall\fR, or a comma-separated list.
+.TP
+.B \-\-log
+Append each snapshot to the metric log.
+.TP
+.B \-\-log\-path " " \fIFILE\fR
+Log destination. Implies \fB\-\-log\fR. Default
+\fI/var/log/systop/metrics.log\fR.
+.TP
+.B \-\-log\-interval " " \fISEC\fR
+Seconds between log records, 0.1 to 60. Independent of \fB\-\-interval\fR.
+.TP
+.B \-\-nice " " \fIN\fR
+Scheduling priority, \-20 to 19. Default 19.
+.TP
+.B \-\-turbostat " " \fIMODE\fR
+Legacy CPU power fallback: \fBauto\fR, \fBon\fR or \fBoff\fR. Default off.
+.TP
+.B \-\-check\-deps
+Report which optional runtime facilities are present, with the exact command
+to install each missing one, and exit.
+.TP
+.B \-\-dump\-config
+Print the effective configuration and exit. The output is valid input for
+.BR systop.conf (5).
+.TP
+.BR \-h ", " \-\-help
+Show usage and exit.
+.TP
+.BR \-V ", " \-\-version
+Show version information and exit.
+.SH CPU PACKAGE POWER
+CPU package power is read from the powercap RAPL energy counter at
+.IR /sys/class/powercap/intel\-rapl:0/energy_uj .
+Despite the name,
+.B intel_rapl_msr
+also binds AMD Zen and later, so this works on both vendors and needs no
+external package.
+.PP
+The kernel ships that attribute mode 0400 owned by root. This is deliberate:
+unrestricted read access enables the PLATYPUS power side channel
+(CVE\-2020\-8694 on Intel, CVE\-2020\-12912 on AMD), by which an attacker can
+correlate energy draw with instruction sequences to recover cryptographic keys
+and defeat KASLR.
+.PP
+The shipped udev rule at
+.I /usr/lib/udev/rules.d/60\-systop\-rapl.rules
+grants group read on that one file to the dedicated
+.B systop
+account, which has no login shell and runs nothing but this read-only
+collector. The exposure is therefore confined to a service account rather than
+being opened to users.
+.PP
+.B Do not add human users to the systop group.
+Doing so re-opens the side channel for them. Reading metrics never requires
+membership: clients read the socket, not the counter.
+.PP
+The socket is therefore group-owned by
+.B adm
+rather than by
+.BR systop ,
+so that permission to read metrics and permission to read the raw energy
+counter are held by different sets of accounts. Adding a user to
+.B adm
+so they can run
+.BR systop (1)
+grants no RAPL access.
+.PP
+Without the rule the daemon still runs and reports power as unavailable.
+Remove the file and reload udev to opt out entirely.
+.SH GPU COLLECTION
+GPU attributes are collected on a separate thread. Reads from
+.B amdgpu
+stall unpredictably when a card is busy or in a low power state, and the cost
+scales with the number of cards; left in the sample loop, one slow card would
+delay every other metric. The loop uses whatever the worker last published and
+never waits for it, so GPU figures may be slightly older than the rest of a
+sample. Their age is published as \fBgpu_age_ms\fR.
+.SH UNIFIED MEMORY
+On parts where the GPU shares system memory, such as the Ryzen AI Max series,
+.I mem_info_vram_total
+reports only the firmware carve-out, which can be as little as 512 MB while the
+GPU can actually address a far larger pool through GTT. Reporting that figure
+as the whole of GPU memory is badly misleading.
+.PP
+Such devices are identified through the KFD topology exposed by
+.BR amdkfd .
+The framebuffer size KFD attributes to the card is compared against the
+driver's own VRAM figure; a large disagreement means the sysfs value is a
+carve-out. The card's SIMD count is then checked, so a small display-only iGPU,
+which also lacks dedicated memory, is not credited with the whole host pool.
+These GPUs report the shared pool and are labelled \fBUMA\fR rather than
+\fBVRAM\fR.
+.PP
+Where
+.B amdkfd
+is not loaded there is no way to tell an APU from a display iGPU, so every card
+is reported at the driver's VRAM figure. On a unified-memory part that is the
+carve-out, matching what other tools show. Load
+.B amdkfd
+to obtain the real pool.
+.SH FILES
+.TP
+.I /etc/systop/systop.conf
+System-wide configuration. See \fBsystop.conf\fR(5).
+.TP
+.I /run/systop/systop.sock
+The snapshot socket.
+.TP
+.I /var/log/systop/metrics.log
+Metric log, when enabled. Rotated by
+.IR /etc/logrotate.d/systop .
+.SH SIGNALS
+.TP
+.B SIGHUP
+Reopen the metric log. Used by logrotate after moving the file aside; this
+avoids the race inherent in \fBcopytruncate\fR, where anything written between
+the copy and the truncate is lost.
+.TP
+.BR SIGTERM ", " SIGINT
+Shut down, removing the socket.
+.SH EXAMPLES
+Read the current snapshot from the shell:
+.PP
+.nf
+.RS
+socat - UNIX-CONNECT:/run/systop/systop.sock | jq .
+.RE
+.fi
+.PP
+Check what optional facilities are missing:
+.PP
+.nf
+.RS
+systopd --check-deps
+.RE
+.fi
+.SH EXIT STATUS
+.TP
+.B 0
+Normal termination, or a terminal option such as \fB\-\-help\fR.
+.TP
+.B 1
+The socket could not be created, or \fB\-\-check\-deps\fR found a required
+facility missing.
+.TP
+.B 2
+Malformed command line.
+.SH SEE ALSO
+.BR systop (1),
+.BR systop.conf (5),
+.BR logrotate (8)
+.SH AUTHOR
+Robert P. Smith <tcclaviger@gmail.com>

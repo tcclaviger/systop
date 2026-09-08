@@ -1,196 +1,340 @@
-#include "gpu.h"
+// systop — interactive terminal monitor entry point.
+//
+// Copyright (C) 2026 Robert P. Smith <tcclaviger@gmail.com>
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// systop renders; systopd collects. In the default mode this process reads
+// nothing from the system at all -- it fetches a snapshot from the collector's
+// unix socket and draws it, so it needs no privilege of any kind.
+//
+// Direct mode remains for machines with no collector installed. It reads sysfs
+// in-process and is labelled as such in the status bar, because CPU package
+// power is not readable by an unprivileged process.
+#include "config.h"
 #include "cpu.h"
+#include "deps.h"
+#include "gpu.h"
 #include "memory.h"
+#include "metriclog.h"
 #include "network.h"
 #include "power.h"
 #include "renderer.h"
+#include "snapshot.h"
 #include "themes.h"
-#include "socket_api.h"
+#include <cerrno>
 #include <csignal>
-#include <unistd.h>
+#include <cstdio>
+#include <ctime>
+#include <memory>
 #include <poll.h>
-#include <vector>
+#include <unistd.h>
 
-static volatile sig_atomic_t g_running = 1;
+namespace {
 
-static void signal_handler(int) {
-    g_running = 0;
-}
+volatile std::sig_atomic_t g_running = 1;
 
-// Wait for input on stdin (if tty) and/or socket, with timeout in ms.
-// Returns true if stdin has data ready.
-static const bool stdin_is_tty = isatty(STDIN_FILENO);
+void handle_stop(int) { g_running = 0; }
 
-static bool wait_for_input(int listen_fd, int timeout_ms) {
-    struct pollfd fds[2];
-    int nfds = 0;
-    int stdin_idx = -1;
-    if (stdin_is_tty) {
-        stdin_idx = nfds;
-        fds[nfds] = {STDIN_FILENO, POLLIN, 0};
-        nfds++;
+// Selectable refresh periods. 0.1s is the floor: below that the sysfs counters
+// themselves do not update meaningfully, so a faster rate would add load
+// without adding information.
+struct SpeedStep {
+    double seconds;
+    const char* label;
+};
+
+constexpr SpeedStep kSpeeds[] = {
+    {0.1, "0.1 second"}, {0.25, "0.25 second"}, {0.5, "0.5 second"},
+    {1.0, "1 second"},   {2.0, "2 second"},     {5.0, "5 second"},
+    {10.0, "10 second"},
+};
+constexpr int kSpeedCount = static_cast<int>(sizeof(kSpeeds) / sizeof(kSpeeds[0]));
+constexpr int kDefaultSpeedIndex = 3;  // 1 second
+
+// Escape-sequence sentinels, outside the byte range so they cannot collide
+// with a literal keypress.
+constexpr int kKeyUp = 256;
+constexpr int kKeyDown = 257;
+constexpr int kKeyNone = -1;
+constexpr int kEscape = 27;
+
+class DirectSource {
+public:
+    explicit DirectSource(const Config& cfg)
+        : gpu_(roots_, /*async=*/true), cpu_(roots_), mem_(roots_), net_(roots_) {
+        net_.set_filter(cfg.net_filter, cfg.net_names);
+        gpu_.set_intervals(cfg.interval_s, cfg.gpu_rescan_secs);
+        gpu_.detect();
+        cpu_.init();
+        net_.detect();
+        power_.init(cfg);
     }
-    if (listen_fd >= 0) {
-        fds[nfds] = {listen_fd, POLLIN, 0};
-        nfds++;
+
+    void sample(Snapshot& out, int /*rescan_secs*/) {
+        const time_t now = time(nullptr);
+
+        power_.poll();
+        // Non-blocking: the GPU worker publishes on its own schedule.
+        gpu_.poll();
+        cpu_.poll();
+        mem_.poll();
+        net_.poll();
+
+        out.gpus = gpu_.stats();
+        out.cpu = cpu_.summary();
+        out.cores = cpu_.cores();
+        out.core_count = cpu_.core_count();
+        out.thread_count = cpu_.thread_count();
+        out.memory = mem_.stats();
+        out.network = net_.stats();
+        out.power = power_.stats();
+        out.timestamp = static_cast<int64_t>(now);
     }
-    if (nfds == 0) { usleep(timeout_ms * 1000); return false; }
-    int ret = poll(fds, nfds, timeout_ms);
-    if (ret <= 0) return false;
-    return stdin_idx >= 0 && (fds[stdin_idx].revents & POLLIN);
+
+private:
+    sysfs::Roots roots_;
+    GpuMonitor gpu_;
+    CpuMonitor cpu_;
+    MemoryMonitor mem_;
+    NetworkMonitor net_;
+    PowerMonitor power_;
+};
+
+bool wait_for_key(int timeout_ms, bool have_tty) {
+    if (!have_tty) {
+        if (timeout_ms > 0) {
+            struct timespec ts {
+                timeout_ms / 1000, (timeout_ms % 1000) * 1000000L
+            };
+            nanosleep(&ts, nullptr);
+        }
+        return false;
+    }
+
+    struct pollfd pfd { STDIN_FILENO, POLLIN, 0 };
+    const int ret = poll(&pfd, 1, timeout_ms);
+    // A SIGWINCH interrupts the wait so the frame is redrawn at once. Without
+    // this the terminal stays visibly broken until the next refresh, which at
+    // the slowest setting is ten seconds.
+    if (ret < 0 && errno == EINTR) return false;
+    return ret > 0 && (pfd.revents & POLLIN) != 0;
 }
 
-// Read an extended key: handles arrow key escape sequences.
-static int read_key(Renderer& r) {
-    int ch = r.poll_key();
-    if (ch != 27) return ch;
-    int ch2 = r.poll_key();
-    if (ch2 != '[') return 27;
-    int ch3 = r.poll_key();
-    if (ch3 == 'A') return 256; // up
-    if (ch3 == 'B') return 257; // down
-    return 27;
+int read_key(Renderer& r) {
+    const int first = r.poll_key();
+    if (first != kEscape) return first;
+    if (r.poll_key() != '[') return kEscape;
+    switch (r.poll_key()) {
+        case 'A': return kKeyUp;
+        case 'B': return kKeyDown;
+        default: return kEscape;
+    }
 }
 
-static void gpu_selector_loop(Renderer& renderer, GpuMonitor& gpu, SocketApi& api,
-                               std::vector<bool>& gpu_visible, const Theme& theme) {
-    int cursor = 0;
-    int count = gpu.count();
+void gpu_selector(Renderer& renderer, const Snapshot& snap, std::vector<bool>& visible,
+                  const Theme& theme) {
+    const int count = static_cast<int>(snap.gpus.size());
     if (count <= 0) return;
-    gpu_visible.resize(count, true);
+
+    visible.resize(static_cast<size_t>(count), true);
+    int cursor = 0;
     renderer.clear_screen();
 
     while (g_running) {
         renderer.begin_frame();
-        renderer.draw_gpu_selector(gpu, gpu_visible, cursor, theme);
+        renderer.draw_gpu_selector(snap.gpus, visible, cursor, theme);
         renderer.end_frame();
 
-        while (g_running) {
-            bool has_input = wait_for_input(api.fd(), 50);
-            api.poll_clients();
-            if (!has_input) continue;
+        if (!wait_for_key(100, renderer.is_tty())) continue;
 
-            int ch = read_key(renderer);
-            if (ch == -1) continue;
-            bool redraw = true;
-            switch (ch) {
-                case 256: case 'k': case 'K':
-                    cursor = (cursor - 1 + count) % count; break;
-                case 257: case 'j': case 'J':
-                    cursor = (cursor + 1) % count; break;
-                case ' ': case '\r': case '\n':
-                    gpu_visible[cursor] = !gpu_visible[cursor]; break;
-                case 'a': case 'A':
-                    for (size_t gi = 0; gi < gpu_visible.size(); gi++) gpu_visible[gi] = true;
-                    break;
-                case 'n':
-                    for (size_t gi = 0; gi < gpu_visible.size(); gi++) gpu_visible[gi] = false;
-                    break;
-                case 'v': case 'V': case 27:
-                    renderer.clear_screen(); return;
-                default: redraw = false; break;
-            }
-            if (redraw) break;
+        const int key = read_key(renderer);
+        if (key == kKeyNone) continue;
+
+        switch (key) {
+            case kKeyUp: case 'k': case 'K':
+                cursor = (cursor - 1 + count) % count;
+                break;
+            case kKeyDown: case 'j': case 'J':
+                cursor = (cursor + 1) % count;
+                break;
+            case ' ': case '\r': case '\n':
+                visible[static_cast<size_t>(cursor)] =
+                    !visible[static_cast<size_t>(cursor)];
+                break;
+            case 'a': case 'A':
+                visible.assign(visible.size(), true);
+                break;
+            case 'n': case 'N':
+                visible.assign(visible.size(), false);
+                break;
+            case 'v': case 'V': case kEscape:
+                renderer.clear_screen();
+                return;
+            default:
+                break;
         }
     }
 }
 
-int main() {
-    signal(SIGINT, signal_handler);
-    signal(SIGTERM, signal_handler);
-
-    GpuMonitor gpu;
-    CpuMonitor cpu;
-    MemoryMonitor mem;
-    NetworkMonitor net;
-    PowerMonitor power;
-    Renderer renderer;
+void list_themes() {
     ThemeManager themes;
-    SocketApi api;
+    printf("Available themes:\n");
+    for (const Theme& t : themes.all()) printf("  %s\n", t.name.c_str());
+}
 
-    gpu.detect();
-    cpu.init();
-    net.detect();
-    power.init();
-    renderer.init();
-    api.init();
+void report_warnings(const Config& cfg) {
+    for (const std::string& w : cfg.warnings) fprintf(stderr, "systop: %s\n", w.c_str());
+}
 
-    bool show_gpu = true, show_cpu = true, show_ram = true, show_net = true;
-    unsigned frame = 0;
-    std::vector<bool> gpu_visible(gpu.count(), true);
+}  // namespace
 
-    static const int speed_us[] = {250000, 500000, 1000000, 2000000, 5000000, 10000000};
-    static const char* speed_labels[] = {"0.25 second", "0.5 second", "1 second", "2 second", "5 second", "10 second"};
-    static const int num_speeds = 6;
-    int speed_idx = 2;
-
-    while (g_running) {
-        if (frame % 30 == 0) {
-            gpu.detect();
-            gpu_visible.resize(gpu.count(), true);
+int main(int argc, char** argv) {
+    Config cfg;
+    const CliResult cli = config_parse_cli(cfg, argc, argv, /*daemon=*/false);
+    if (cli.should_exit) {
+        report_warnings(cfg);
+        switch (cli.exit_code) {
+            case kExitListThemes: list_themes(); return 0;
+            case kExitDumpConfig: config_dump(cfg, /*daemon=*/false); return 0;
+            case kExitCheckDeps: return deps_report(cfg, /*daemon=*/false) ? 0 : 1;
+            default: return cli.exit_code;
         }
-        frame++;
+    }
 
-        renderer.begin_frame();
-        if (renderer.width() < 100) {
-            renderer.draw_too_narrow(renderer.width());
-            renderer.end_frame();
-            usleep(1000000);
-            continue;
+    apply_scheduling(cfg);
+    report_warnings(cfg);
+
+    struct sigaction sa {};
+    sa.sa_handler = handle_stop;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+
+    ThemeManager themes;
+    if (!cfg.theme.empty() && !themes.select(cfg.theme))
+        fprintf(stderr, "systop: unknown theme '%s'; using %s\n", cfg.theme.c_str(),
+                themes.current().name.c_str());
+
+    Renderer renderer;
+    renderer.configure(cfg);
+
+    // Establish the feed before touching the terminal, so any diagnostic is
+    // readable rather than being wiped by the first frame.
+    SnapshotClient client;
+    std::unique_ptr<DirectSource> direct;
+    Snapshot snap;
+    std::string error;
+
+    bool use_collector = cfg.source != Source::Direct;
+    if (use_collector) {
+        if (!client.fetch(cfg.socket_path, snap, error)) {
+            if (cfg.source == Source::Socket) {
+                fprintf(stderr, "systop: %s\n", error.c_str());
+                fprintf(stderr,
+                        "systop: is systopd running? (systemctl status systopd)\n");
+                return 1;
+            }
+            fprintf(stderr, "systop: %s\n", error.c_str());
+            fprintf(stderr, "systop: falling back to direct reads; CPU package power "
+                            "will be unavailable\n");
+            use_collector = false;
         }
+    }
+    if (!use_collector) direct.reset(new DirectSource(cfg));
 
-        power.poll();
-
-        if (show_gpu) {
-            int smi_interval = speed_us[speed_idx] >= 1000000 ? speed_us[speed_idx] / 1000000 : 1;
-            gpu.poll_power_levels(smi_interval);
-            gpu.poll();
-            renderer.draw_gpu(gpu, themes.current(), gpu_visible);
-        }
-        if (show_cpu) {
-            cpu.poll();
-            renderer.draw_cpu(cpu, power.stats(), themes.current());
-        }
-        if (show_ram) {
-            mem.poll();
-            renderer.draw_ram(mem, themes.current());
-        }
-        if (show_net) {
-            net.poll();
-            renderer.draw_net(net, themes.current());
-        }
-
-        renderer.draw_status(show_gpu, show_cpu, show_ram, show_net,
-                            themes, speed_labels[speed_idx]);
-        renderer.end_frame();
-
-        api.update_json(gpu, cpu, mem, net, power);
-
-        // Single poll(): sleep for the full update interval, wake on keyboard or socket
-        int timeout_ms = speed_us[speed_idx] / 1000;
-        bool has_stdin = wait_for_input(api.fd(), timeout_ms);
-        api.poll_clients();
-        if (has_stdin) {
-            int ch;
-            while ((ch = renderer.poll_key()) != -1) {
-                switch (ch) {
-                    case 'g': case 'G': show_gpu = !show_gpu; renderer.clear_screen(); break;
-                    case 'c': case 'C': show_cpu = !show_cpu; renderer.clear_screen(); break;
-                    case 'r': case 'R': show_ram = !show_ram; renderer.clear_screen(); break;
-                    case 'n': case 'N': show_net = !show_net; renderer.clear_screen(); break;
-                    case 't': case 'T': themes.next(); renderer.clear_screen(); break;
-                    case 's': case 'S': speed_idx = (speed_idx + 1) % num_speeds; break;
-                    case 'v': case 'V':
-                        gpu_selector_loop(renderer, gpu, api, gpu_visible, themes.current());
-                        break;
-                    case 'q': case 'Q': g_running = 0; break;
-                }
+    int speed_index = kDefaultSpeedIndex;
+    // An explicit interval overrides the default step; the nearest step is
+    // selected so the S key still cycles sensibly from there.
+    if (cfg.cli.interval) {
+        double best = -1.0;
+        for (int i = 0; i < kSpeedCount; i++) {
+            const double diff = kSpeeds[i].seconds > cfg.interval_s
+                                    ? kSpeeds[i].seconds - cfg.interval_s
+                                    : cfg.interval_s - kSpeeds[i].seconds;
+            if (best < 0.0 || diff < best) {
+                best = diff;
+                speed_index = i;
             }
         }
     }
 
-    api.shutdown();
-    power.shutdown();
+    MetricLog log;
+    if (cfg.log_enabled && !log.open(cfg, error))
+        fprintf(stderr, "systop: logging disabled: %s\n", error.c_str());
+
+    renderer.init();
+    Renderer::install_resize_handler();
+
+    bool show_gpu = cfg.show_gpu, show_cpu = cfg.show_cpu;
+    bool show_ram = cfg.show_ram, show_net = cfg.show_net;
+    std::vector<bool> gpu_visible(snap.gpus.size(), true);
+    FeedState feed = use_collector ? FeedState::Collector : FeedState::Direct;
+
+    while (g_running) {
+        if (use_collector) {
+            Snapshot fresh;
+            if (client.fetch(cfg.socket_path, fresh, error)) {
+                snap = std::move(fresh);
+                feed = FeedState::Collector;
+            } else {
+                // Keep drawing the last good data, but label it, rather than
+                // presenting stale numbers as current.
+                feed = FeedState::Stale;
+            }
+        } else {
+            direct->sample(snap, cfg.gpu_rescan_secs);
+            feed = FeedState::Direct;
+        }
+
+        gpu_visible.resize(snap.gpus.size(), true);
+
+        renderer.begin_frame();
+
+        // The minimum is computed from the panels actually enabled, so a
+        // reduced layout is not refused for space the full one would need.
+        const Renderer::MinSize need = renderer.min_size(
+            show_gpu, show_cpu, show_ram, show_net, static_cast<int>(snap.gpus.size()),
+            static_cast<int>(snap.cores.size()), static_cast<int>(snap.network.size()));
+        if (!renderer.fits(need)) {
+            renderer.draw_too_small(renderer.width(), renderer.height());
+            renderer.end_frame();
+            wait_for_key(1000, renderer.is_tty());
+            continue;
+        }
+
+        if (show_gpu) renderer.draw_gpu(snap.gpus, themes.current(), gpu_visible);
+        if (show_cpu)
+            renderer.draw_cpu(snap.cpu, snap.cores, snap.power, themes.current());
+        if (show_ram) renderer.draw_ram(snap.memory, themes.current());
+        if (show_net) renderer.draw_net(snap.network, themes.current());
+
+        renderer.draw_status(show_gpu, show_cpu, show_ram, show_net, themes,
+                             kSpeeds[speed_index].label, feed);
+        renderer.end_frame();
+
+        const int timeout_ms = static_cast<int>(kSpeeds[speed_index].seconds * 1000.0);
+        if (!wait_for_key(timeout_ms, renderer.is_tty())) continue;
+
+        int key;
+        while ((key = renderer.poll_key()) != kKeyNone) {
+            switch (key) {
+                case 'g': case 'G': show_gpu = !show_gpu; renderer.clear_screen(); break;
+                case 'c': case 'C': show_cpu = !show_cpu; renderer.clear_screen(); break;
+                case 'r': case 'R': show_ram = !show_ram; renderer.clear_screen(); break;
+                case 'n': case 'N': show_net = !show_net; renderer.clear_screen(); break;
+                case 't': case 'T': themes.next(); renderer.clear_screen(); break;
+                case 's': case 'S':
+                    speed_index = (speed_index + 1) % kSpeedCount;
+                    break;
+                case 'v': case 'V':
+                    gpu_selector(renderer, snap, gpu_visible, themes.current());
+                    break;
+                case 'q': case 'Q': g_running = 0; break;
+                default: break;
+            }
+        }
+    }
+
     renderer.shutdown();
     return 0;
 }

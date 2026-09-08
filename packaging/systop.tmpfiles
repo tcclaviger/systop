@@ -1,0 +1,13 @@
+# systop — directories owned by the collector daemon.
+#
+# Copyright (C) 2026 Robert P. Smith <tcclaviger@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# The runtime directory is also declared as RuntimeDirectory= in the unit, so
+# it exists even when systopd is started outside of a boot sequence; this entry
+# keeps it correct for anything inspecting the socket before first start.
+#
+# Mode 0750 on the log directory: readable by group adm, which is the
+# conventional Debian group for log readers, and not world readable.
+d /run/systop     0755 systop systop -
+d /var/log/systop 0750 systop adm    -

@@ -1,65 +1,154 @@
+// systop — network interface throughput monitoring.
+//
+// Copyright (C) 2026 Robert P. Smith <tcclaviger@gmail.com>
+// SPDX-License-Identifier: GPL-2.0-or-later
 #include "network.h"
-#include "sysfs.h"
-#include <filesystem>
 #include <algorithm>
+#include <cstring>
+#include <dirent.h>
 
-namespace fs = std::filesystem;
+namespace {
+
+constexpr int64_t kBitsPerByte = 8;
+constexpr int64_t kBitsPerMegabit = 1000000;
+
+// Loopback carries no meaningful throughput information and would otherwise
+// dominate the display on an otherwise idle machine.
+constexpr char kLoopback[] = "lo";
+
+double elapsed_seconds(const struct timespec& a, const struct timespec& b) {
+    return static_cast<double>(b.tv_sec - a.tv_sec) +
+           static_cast<double>(b.tv_nsec - a.tv_nsec) / 1e9;
+}
+
+}  // namespace
+
+NetworkMonitor::NetworkMonitor(sysfs::Roots roots) : roots_(std::move(roots)) {}
+
+void NetworkMonitor::set_filter(NetFilter filter, std::vector<std::string> names) {
+    filter_ = filter;
+    filter_names_ = std::move(names);
+}
+
+bool NetworkMonitor::accepts(const std::string& name, const std::string& dir) const {
+    if (name == kLoopback) return false;
+
+    switch (filter_) {
+        case NetFilter::List:
+            return std::find(filter_names_.begin(), filter_names_.end(), name) !=
+                   filter_names_.end();
+        case NetFilter::All:
+            return true;
+        case NetFilter::Physical:
+            // A device symlink means the interface is backed by real hardware,
+            // which excludes bridges, bonds, tunnels and veth pairs.
+            return sysfs::exists(dir + "/device");
+    }
+    return false;
+}
 
 void NetworkMonitor::detect() {
     ifaces_.clear();
+    stats_.clear();
     cache_.invalidate();
-    for (auto& entry : fs::directory_iterator("/sys/class/net")) {
-        auto name = entry.path().filename().string();
-        if (!sysfs::exists(entry.path().string() + "/device")) continue;
+    have_prev_time_ = false;
 
-        auto base = entry.path().string() + "/statistics/";
-        IfacePrev p;
-        p.name = name;
-        p.rx_bytes = static_cast<uint64_t>(sysfs::read_int(base + "rx_bytes", 0));
-        p.tx_bytes = static_cast<uint64_t>(sysfs::read_int(base + "tx_bytes", 0));
-        p.rx_packets = static_cast<uint64_t>(sysfs::read_int(base + "rx_packets", 0));
-        p.tx_packets = static_cast<uint64_t>(sysfs::read_int(base + "tx_packets", 0));
-        p.rx_max = 0; p.rx_min = -1;
-        p.tx_max = 0; p.tx_min = -1;
-        ifaces_.push_back(p);
+    DIR* dir = opendir(roots_.net.c_str());
+    if (!dir) return;
+
+    std::vector<std::string> names;
+    for (struct dirent* entry = readdir(dir); entry != nullptr; entry = readdir(dir)) {
+        if (entry->d_name[0] == '.') continue;
+        const std::string name = entry->d_name;
+        if (!accepts(name, roots_.net + "/" + name)) continue;
+        names.push_back(name);
     }
-    std::sort(ifaces_.begin(), ifaces_.end(),
-        [](const IfacePrev& a, const IfacePrev& b) { return a.name < b.name; });
+    closedir(dir);
+
+    // Stable display order; readdir order is unspecified.
+    std::sort(names.begin(), names.end());
+
+    for (auto& name : names) {
+        IfacePrev prev;
+        prev.name = std::move(name);
+        ifaces_.push_back(std::move(prev));
+    }
 }
 
 void NetworkMonitor::poll() {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return;
+
+    const double dt = have_prev_time_ ? elapsed_seconds(prev_time_, now) : 0.0;
+    const bool have_interval = have_prev_time_ && dt > 0.0;
+    prev_time_ = now;
+    have_prev_time_ = true;
+
     stats_.resize(ifaces_.size());
     for (size_t i = 0; i < ifaces_.size(); i++) {
-        auto& p = ifaces_[i];
-        auto& s = stats_[i];
-        s.name = p.name;
+        IfacePrev& prev = ifaces_[i];
+        IfaceStats& s = stats_[i];
+        s.name = prev.name;
 
-        auto base = "/sys/class/net/" + p.name;
-        auto speed = cache_.read_int(base + "/speed", 0);
-        s.link_speed_mbps = speed > 0 ? static_cast<int>(speed) : 0;
+        const std::string base = roots_.net + "/" + prev.name;
+        const std::string stat_base = base + "/statistics/";
 
-        auto stat_base = base + "/statistics/";
-        auto cur_rx = static_cast<uint64_t>(cache_.read_int(stat_base + "rx_bytes", 0));
-        auto cur_tx = static_cast<uint64_t>(cache_.read_int(stat_base + "tx_bytes", 0));
-        auto cur_rx_p = static_cast<uint64_t>(cache_.read_int(stat_base + "rx_packets", 0));
-        auto cur_tx_p = static_cast<uint64_t>(cache_.read_int(stat_base + "tx_packets", 0));
+        // speed reads as -1 on a down link and is absent on virtual devices.
+        const int64_t speed = cache_.read_int(base + "/speed", -1);
+        s.link_speed_present = speed > 0;
+        s.link_speed_mbps = s.link_speed_present ? static_cast<int>(speed) : 0;
 
-        // Wrap-safe deltas (compute bytes first, then multiply to avoid overflow)
-        uint64_t rx_delta = cur_rx >= p.rx_bytes ? cur_rx - p.rx_bytes : 0;
-        uint64_t tx_delta = cur_tx >= p.tx_bytes ? cur_tx - p.tx_bytes : 0;
-        s.rx_bps = static_cast<int64_t>(rx_delta <= INT64_MAX / 8 ? rx_delta * 8 : INT64_MAX);
-        s.tx_bps = static_cast<int64_t>(tx_delta <= INT64_MAX / 8 ? tx_delta * 8 : INT64_MAX);
-        s.rx_pps = cur_rx_p >= p.rx_packets ? static_cast<int64_t>(cur_rx_p - p.rx_packets) : 0;
-        s.tx_pps = cur_tx_p >= p.tx_packets ? static_cast<int64_t>(cur_tx_p - p.tx_packets) : 0;
+        const auto rx_bytes =
+            static_cast<uint64_t>(cache_.read_int(stat_base + "rx_bytes", 0));
+        const auto tx_bytes =
+            static_cast<uint64_t>(cache_.read_int(stat_base + "tx_bytes", 0));
+        const auto rx_packets =
+            static_cast<uint64_t>(cache_.read_int(stat_base + "rx_packets", 0));
+        const auto tx_packets =
+            static_cast<uint64_t>(cache_.read_int(stat_base + "tx_packets", 0));
 
-        p.rx_bytes = cur_rx;
-        p.tx_bytes = cur_tx;
-        p.rx_packets = cur_rx_p;
-        p.tx_packets = cur_tx_p;
+        if (prev.have_prev && have_interval) {
+            // Counters are monotonic but reset when a driver reloads, so a
+            // backwards step is treated as no traffic rather than as an
+            // enormous delta.
+            const uint64_t rx_delta =
+                rx_bytes >= prev.rx_bytes ? rx_bytes - prev.rx_bytes : 0;
+            const uint64_t tx_delta =
+                tx_bytes >= prev.tx_bytes ? tx_bytes - prev.tx_bytes : 0;
+            const uint64_t rx_pkt_delta =
+                rx_packets >= prev.rx_packets ? rx_packets - prev.rx_packets : 0;
+            const uint64_t tx_pkt_delta =
+                tx_packets >= prev.tx_packets ? tx_packets - prev.tx_packets : 0;
 
-        // Utilization %
-        if (s.link_speed_mbps > 0) {
-            auto link_bps = static_cast<int64_t>(s.link_speed_mbps) * 1000000;
+            // Divided by the measured interval, not an assumed second: the
+            // sample period is configurable from 0.1s upwards, so a hardcoded
+            // divisor would misreport by exactly that factor.
+            s.rx_bps =
+                static_cast<int64_t>(static_cast<double>(rx_delta) * kBitsPerByte / dt);
+            s.tx_bps =
+                static_cast<int64_t>(static_cast<double>(tx_delta) * kBitsPerByte / dt);
+            s.rx_pps = static_cast<int64_t>(static_cast<double>(rx_pkt_delta) / dt);
+            s.tx_pps = static_cast<int64_t>(static_cast<double>(tx_pkt_delta) / dt);
+
+            if (s.rx_bps > prev.rx_max_bps) prev.rx_max_bps = s.rx_bps;
+            if (s.tx_bps > prev.tx_max_bps) prev.tx_max_bps = s.tx_bps;
+            if (prev.rx_min_bps < 0 || s.rx_bps < prev.rx_min_bps)
+                prev.rx_min_bps = s.rx_bps;
+            if (prev.tx_min_bps < 0 || s.tx_bps < prev.tx_min_bps)
+                prev.tx_min_bps = s.tx_bps;
+        } else {
+            s.rx_bps = s.tx_bps = s.rx_pps = s.tx_pps = 0;
+        }
+
+        prev.rx_bytes = rx_bytes;
+        prev.tx_bytes = tx_bytes;
+        prev.rx_packets = rx_packets;
+        prev.tx_packets = tx_packets;
+        prev.have_prev = true;
+
+        if (s.link_speed_present) {
+            const int64_t link_bps =
+                static_cast<int64_t>(s.link_speed_mbps) * kBitsPerMegabit;
             s.rx_pct = std::min(100, static_cast<int>(s.rx_bps * 100 / link_bps));
             s.tx_pct = std::min(100, static_cast<int>(s.tx_bps * 100 / link_bps));
         } else {
@@ -67,17 +156,9 @@ void NetworkMonitor::poll() {
             s.tx_pct = 0;
         }
 
-        // Min/max tracking
-        int rx_mbps = static_cast<int>(s.rx_bps / 1000000);
-        int tx_mbps = static_cast<int>(s.tx_bps / 1000000);
-        if (rx_mbps > p.rx_max) p.rx_max = rx_mbps;
-        if (tx_mbps > p.tx_max) p.tx_max = tx_mbps;
-        if (p.rx_min < 0 || rx_mbps < p.rx_min) p.rx_min = rx_mbps;
-        if (p.tx_min < 0 || tx_mbps < p.tx_min) p.tx_min = tx_mbps;
-
-        s.rx_max_mbps = p.rx_max;
-        s.rx_min_mbps = p.rx_min;
-        s.tx_max_mbps = p.tx_max;
-        s.tx_min_mbps = p.tx_min;
+        s.rx_max_bps = prev.rx_max_bps;
+        s.rx_min_bps = prev.rx_min_bps;
+        s.tx_max_bps = prev.tx_max_bps;
+        s.tx_min_bps = prev.tx_min_bps;
     }
 }

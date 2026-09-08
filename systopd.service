@@ -1,12 +1,143 @@
+# systop — collector daemon unit.
+#
+# Copyright (C) 2026 Robert P. Smith <tcclaviger@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-or-later
+
 [Unit]
-Description=systop system monitor daemon
+Description=systop metrics collector
+Documentation=man:systopd(8) man:systop.conf(5)
 After=local-fs.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/systopd
+ExecStart=/usr/bin/systopd
 Restart=on-failure
 RestartSec=5
+
+# Rotation moves the log aside and signals the daemon to reopen it. Reload is
+# mapped to the same signal so `systemctl reload systopd` does the same thing.
+ExecReload=/bin/kill -HUP $MAINPID
+
+# ── Identity ────────────────────────────────────────────────────
+# A dedicated account created by systop.sysusers. Not DynamicUser: the RAPL
+# udev rule grants read access to a fixed group, and the socket is owned by
+# that group, both of which need the GID to be stable across restarts.
+User=systop
+Group=systop
+
+# Membership of adm, so the daemon can hand the socket to that group.
+#
+# Changing a file's group to one the process does not belong to requires
+# CAP_CHOWN, and this daemon deliberately holds no capabilities at all.
+# Belonging to the target group makes the same chgrp an ordinary permitted
+# operation instead of a privileged one.
+#
+# adm confers only the ability to read logs and monitoring data. It is
+# specifically NOT the systop group, which carries RAPL counter access.
+SupplementaryGroups=adm
+
+# Creates and owns /run/systop, where the socket lives. systemd removes it on
+# stop, so no stale socket survives a crash.
+RuntimeDirectory=systop
+RuntimeDirectoryMode=0755
+
+# The metric log, when enabled. Left in place across restarts.
+LogsDirectory=systop
+LogsDirectoryMode=0750
+
+# ── Scheduling ──────────────────────────────────────────────────
+# A monitor must never compete with the work it measures. The daemon also
+# lowers its own priority at startup, so this holds even when it is run by
+# hand rather than through systemd.
+Nice=19
+IOSchedulingClass=idle
+CPUSchedulingPolicy=other
+
+# ── Sandboxing ──────────────────────────────────────────────────
+# This process only ever reads sysfs and procfs and writes one unix socket and
+# one log file, so almost everything can be taken away.
+NoNewPrivileges=true
+
+# No capabilities whatsoever. Reading the RAPL counter is arranged through
+# group permission on that single file, not by granting the daemon a
+# capability that would let it read anything on the system.
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# ProtectSystem=strict makes the entire hierarchy read-only; the only writable
+# locations are those granted by RuntimeDirectory and LogsDirectory above.
+# This is why the socket belongs in /run/systop rather than /tmp: the runtime
+# directory is granted automatically, whereas a socket in /tmp would require
+# both PrivateTmp=false and an explicit ReadWritePaths=/tmp hole.
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+PrivateUsers=false
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectControlGroups=true
+ProtectHostname=true
+
+# Hide other users' processes. The collector reads only non-process files in
+# /proc -- stat and meminfo -- so it never needs to see the process tree.
+#
+# ProcSubset=pid is deliberately NOT set: that would hide exactly those two
+# files and break CPU and memory collection entirely.
+ProtectProc=invisible
+
+# Files are created world-inaccessible by default. The socket and the metric
+# log are then given their intended modes explicitly, so nothing depends on
+# inheriting a permissive umask.
+UMask=0027
+
+# PrivateDevices grants a small default device ACL; nothing here needs any of
+# it, including the real-time clock.
+DevicePolicy=closed
+
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RemoveIPC=true
+
+# AF_UNIX only. There is no network listener and no reason for this process to
+# be able to create one. systemd-analyze still counts AF_UNIX as exposure; it
+# cannot be removed, since the socket is the daemon's entire output.
+RestrictAddressFamilies=AF_UNIX
+
+# PrivateNetwork is deliberately NOT enabled, despite being the single largest
+# remaining exposure score. An empty network namespace would leave /sys/class/net
+# containing only loopback, so every interface this daemon exists to report
+# would silently disappear.
+#
+# PrivateUsers is likewise left off: remapping UIDs breaks the group-based
+# read access to the RAPL counter that CPU package power depends on.
+
+# No IP traffic of any kind. The daemon speaks only to a unix socket, so an
+# empty address allow list costs nothing and removes the capability outright.
+IPAddressDeny=any
+
+# Rules out every architecture but the native one, so a compat-mode syscall
+# cannot be used to sidestep the filter below.
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# @resources is deliberately NOT denied: it contains setpriority, which the
+# daemon calls on itself to drop to nice 19. Denying it killed the process with
+# SIGSYS on startup.
+SystemCallFilter=~@privileged @obsolete @mount @swap @reboot @debug
+
+# A blocked syscall returns EPERM rather than raising SIGSYS. A monitor should
+# degrade when it meets an unexpected restriction, not die in a restart loop --
+# and the code already treats a refused operation as a warning and continues.
+SystemCallErrorNumber=EPERM
+
+# ProtectSystem=strict makes the whole filesystem read-only; the two
+# directories above are exempted by RuntimeDirectory and LogsDirectory.
+# procfs and sysfs stay readable, which is all the collector needs.
 
 [Install]
 WantedBy=multi-user.target

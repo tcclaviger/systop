@@ -1,0 +1,138 @@
+.\" systop — manual page for systop.
+.\"
+.\" Copyright (C) 2026 Robert P. Smith <tcclaviger@gmail.com>
+.\" SPDX-License-Identifier: GPL-2.0-or-later
+.TH SYSTOP 1 "2026-08-07" "systop 1.1.0" "User Commands"
+.SH NAME
+systop \- terminal monitor for GPU, CPU, memory and network
+.SH SYNOPSIS
+.B systop
+.RI [ OPTION ]...
+.SH DESCRIPTION
+.B systop
+displays GPU, CPU, memory and network statistics in the terminal.
+.PP
+By default it reads nothing from the system itself. It fetches a snapshot from
+the collector
+.BR systopd (8)
+over a unix socket and renders it, so it runs with no privilege of any kind.
+Where no collector is installed it falls back to reading
+.I sysfs
+directly, which is labelled in the status bar; CPU package power is
+unavailable in that mode because the RAPL counter is not readable by an
+unprivileged process.
+.PP
+The status bar always states the data source: \fBsystopd\fR when reading from
+the collector, \fBdirect\fR when reading sysfs in-process, and \fBSTALE\fR when
+the last fetch failed and the previous snapshot is still being shown.
+.SH OPTIONS
+.TP
+.BR \-c ", " \-\-config " " \fIFILE\fR
+Read settings from \fIFILE\fR instead of the default files.
+.TP
+.BR \-i ", " \-\-interval " " \fISEC\fR
+Refresh period in seconds. Range 0.05 to 3600, default 1.0.
+.TP
+.BR \-t ", " \-\-theme " " \fINAME\fR
+Colour theme. See \fB\-\-list\-themes\fR.
+.TP
+.BR \-p ", " \-\-panels " " \fILIST\fR
+Panels to show: any of \fBgpu\fR, \fBcpu\fR, \fBram\fR, \fBnet\fR, or
+\fBall\fR / \fBnone\fR.
+.TP
+.BR \-n ", " \-\-interfaces " " \fISPEC\fR
+Interfaces to show: \fBphysical\fR, \fBall\fR, or a comma-separated list.
+.TP
+.B \-\-source " " \fIMODE\fR
+Where to read data.
+.RS
+.TP
+.B auto
+Prefer the collector, fall back to direct reads. The default.
+.TP
+.B socket
+Require the collector; exit with an error if it is not running.
+.TP
+.B direct
+Always read sysfs in this process. No CPU package power.
+.RE
+.TP
+.B \-\-min\-width " " \fICOLS\fR
+Minimum terminal width before the display is replaced by a resize prompt.
+.TP
+.BR \-s ", " \-\-socket " " \fIPATH\fR
+Collector socket to read from.
+.TP
+.B \-\-log ", " \-\-log\-path " " \fIFILE\fR ", " \-\-log\-interval " " \fISEC\fR
+Write one JSON line per sample to a log file. In socket mode the collector is
+already writing the authoritative log, so this applies to direct mode.
+.TP
+.B \-\-nice " " \fIN\fR
+Scheduling priority, \-20 to 19. Default 19.
+.TP
+.B \-\-list\-themes
+List available themes and exit.
+.TP
+.B \-\-check\-deps
+Report which optional runtime facilities are present and exit.
+.TP
+.B \-\-dump\-config
+Print the effective configuration and exit.
+.TP
+.BR \-h ", " \-\-help
+Show usage and exit.
+.TP
+.BR \-V ", " \-\-version
+Show version information and exit.
+.SH KEYS
+.TP
+.BR G ", " C ", " R ", " N
+Toggle the GPU, CPU, RAM and NET panels.
+.TP
+.B V
+GPU selector. Arrow keys or \fBj\fR/\fBk\fR to move, \fBSpace\fR to toggle,
+\fBA\fR all on, \fBN\fR all off, \fBV\fR or \fBEsc\fR to leave.
+.TP
+.B T
+Cycle colour themes.
+.TP
+.B S
+Cycle the refresh period: 0.1, 0.25, 0.5, 1, 2, 5 and 10 seconds.
+.TP
+.B Q
+Quit.
+.SH DISPLAY
+A sensor the hardware does not provide is shown as \fB\-\fR, never as zero, so
+a card with no fan fitted is not confused with a stopped fan.
+.PP
+The memory row is labelled \fBVRAM\fR on discrete GPUs and \fBUMA\fR on parts
+that share system memory. On the latter the figure is the pool the GPU can
+actually address, not the small firmware carve-out that
+.I mem_info_vram_total
+reports. See \fBsystopd\fR(8).
+.SH FILES
+.TP
+.I /etc/systop/systop.conf
+System-wide configuration.
+.TP
+.I $XDG_CONFIG_HOME/systop/systop.conf
+Per-user configuration, overriding the above. Falls back to
+\fI~/.config/systop/systop.conf\fR.
+.TP
+.I $XDG_RUNTIME_DIR/systop.sock
+Socket used when an interactive systop serves its own snapshot.
+.SH EXIT STATUS
+.TP
+.B 0
+Normal termination.
+.TP
+.B 1
+\fB\-\-source socket\fR was given and the collector could not be reached.
+.TP
+.B 2
+Malformed command line.
+.SH SEE ALSO
+.BR systopd (8),
+.BR systop.conf (5)
+.SH AUTHOR
+Robert P. Smith <tcclaviger@gmail.com>

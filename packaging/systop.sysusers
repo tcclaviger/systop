@@ -1,0 +1,9 @@
+# systop — dedicated system account for the collector daemon.
+#
+# Copyright (C) 2026 Robert P. Smith <tcclaviger@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# No home directory and no login shell: this account exists only so systopd
+# can run without privileges, and so the RAPL udev rule has a single narrow
+# group to grant. Do not add human users to this group.
+u systop - "systop metrics collector" /nonexistent /usr/sbin/nologin

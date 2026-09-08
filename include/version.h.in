@@ -1,0 +1,7 @@
+#pragma once
+
+// Generated from version.h.in by CMake. Do not edit the generated copy.
+#define SYSTOP_VERSION      "@PROJECT_VERSION@"
+#define SYSTOP_NAME         "@PROJECT_NAME@"
+#define SYSTOP_SYSCONFDIR   "@SYSTOP_SYSCONFDIR@"
+#define SYSTOP_RUNSTATEDIR  "@SYSTOP_RUNSTATEDIR@"

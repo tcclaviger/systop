@@ -1,1 +1,40 @@
-build/
+# systop — track only what is needed to build, install, run or modify it.
+#
+# Everything is ignored by default. Each un-ignore below is deliberate. Add a
+# new source file by adding it here; anything else on disk stays local.
+
+*
+
+# Project
+!.gitignore
+!README.md
+!CHANGELOG.md
+!LICENSE
+!CMakeLists.txt
+
+# Source
+!src/
+!src/*.cpp
+!include/
+!include/*.h
+!include/version.h.in
+
+# Runtime integration: unit, config, udev rule, account and directory setup
+!systopd.service
+!packaging/
+!packaging/60-systop-rapl.rules
+!packaging/systop.conf
+!packaging/systop.logrotate
+!packaging/systop.sysusers
+!packaging/systop.tmpfiles
+
+# Man pages, installed by CMake
+!docs/
+!docs/systop.1
+!docs/systop.conf.5
+!docs/systopd.8
+
+# Install and remove a build on this machine
+!tools/
+!tools/install-local.sh
+!tools/uninstall-local.sh

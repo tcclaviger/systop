@@ -1,32 +1,53 @@
+// systop — cached sysfs and procfs readers.
+//
+// Copyright (C) 2026 Robert P. Smith <tcclaviger@gmail.com>
+// SPDX-License-Identifier: GPL-2.0-or-later
 #include "sysfs.h"
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <fcntl.h>
-#include <cstring>
-#include <cstdlib>
 
 namespace sysfs {
+namespace {
+
+// sysfs attributes are single values, not documents. A small bound keeps every
+// read on the stack and caps what a malformed or hostile file can cost.
+constexpr size_t kAttrBufSize = 256;
+
+// Parses a leading integer, rejecting input with no digits at all. Trailing
+// text is tolerated because several attributes append a unit suffix.
+bool parse_int(const char* text, int64_t& out) {
+    errno = 0;
+    char* end = nullptr;
+    long long v = strtoll(text, &end, 10);
+    if (end == text || errno == ERANGE) return false;
+    out = static_cast<int64_t>(v);
+    return true;
+}
+
+}  // namespace
 
 std::string read_file(const std::string& path) {
-    int fd = open(path.c_str(), O_RDONLY);
+    // O_CLOEXEC: these descriptors must never survive into a child process.
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return {};
-    char buf[256];
+    char buf[kAttrBufSize];
     ssize_t n = read(fd, buf, sizeof(buf) - 1);
     close(fd);
     if (n <= 0) return {};
     buf[n] = '\0';
-    char* nl = strchr(buf, '\n');
-    if (nl) *nl = '\0';
+    if (char* nl = strchr(buf, '\n')) *nl = '\0';
     return buf;
 }
 
 int64_t read_int(const std::string& path, int64_t fallback) {
     auto s = read_file(path);
     if (s.empty()) return fallback;
-    char* end;
-    long long val = strtoll(s.c_str(), &end, 10);
-    if (end == s.c_str()) return fallback;
-    return static_cast<int64_t>(val);
+    int64_t v;
+    return parse_int(s.c_str(), v) ? v : fallback;
 }
 
 bool exists(const std::string& path) {
@@ -34,45 +55,61 @@ bool exists(const std::string& path) {
     return stat(path.c_str(), &st) == 0;
 }
 
-// --- CachedReader ---
-
-CachedReader::~CachedReader() {
-    invalidate();
+bool read_scaled(const std::string& path, int64_t divisor, int& out) {
+    if (divisor == 0) return false;
+    auto s = read_file(path);
+    if (s.empty()) return false;
+    int64_t v;
+    if (!parse_int(s.c_str(), v)) return false;
+    out = static_cast<int>(v / divisor);
+    return true;
 }
 
+// ── CachedReader ────────────────────────────────────────────────
+
+CachedReader::~CachedReader() { invalidate(); }
+
 void CachedReader::invalidate() {
-    for (auto& kv : fds_) {
+    for (auto& kv : fds_)
         if (kv.second >= 0) close(kv.second);
-    }
     fds_.clear();
 }
 
 int CachedReader::get_fd(const std::string& path) {
     auto it = fds_.find(path);
-    if (it != fds_.end()) {
-        if (it->second >= 0) return it->second;
-        return -1;
-    }
-    int fd = open(path.c_str(), O_RDONLY);
+    // A cached -1 means a previous open failed; remember that rather than
+    // retrying a missing attribute on every poll.
+    if (it != fds_.end()) return it->second;
+
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     fds_[path] = fd;
     return fd;
 }
 
 int64_t CachedReader::read_int(const std::string& path, int64_t fallback) {
-    int fd = get_fd(path);
-    if (fd < 0) return fallback;
-
-    if (lseek(fd, 0, SEEK_SET) < 0) return fallback;
-
-    char buf[64];
-    ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
-    if (n <= 0) return fallback;
-    buf[n] = '\0';
-
-    char* end;
-    long long val = strtoll(buf, &end, 10);
-    if (end == buf) return fallback;
-    return static_cast<int64_t>(val);
+    int64_t value;
+    return read_raw(path, value) ? value : fallback;
 }
 
-} // namespace sysfs
+bool CachedReader::read_scaled(const std::string& path, int64_t divisor, int& out) {
+    if (divisor == 0) return false;
+    int64_t value;
+    if (!read_raw(path, value)) return false;
+    out = static_cast<int>(value / divisor);
+    return true;
+}
+
+bool CachedReader::read_raw(const std::string& path, int64_t& out) {
+    const int fd = get_fd(path);
+    if (fd < 0) return false;
+    if (lseek(fd, 0, SEEK_SET) < 0) return false;
+
+    char buf[kAttrBufSize];
+    const ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+
+    return parse_int(buf, out);
+}
+
+}  // namespace sysfs

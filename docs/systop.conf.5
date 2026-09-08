@@ -1,0 +1,180 @@
+.\" systop — manual page for systop.conf.
+.\"
+.\" Copyright (C) 2026 Robert P. Smith <tcclaviger@gmail.com>
+.\" SPDX-License-Identifier: GPL-2.0-or-later
+.TH SYSTOP.CONF 5 "2026-08-07" "systop 1.1.0" "File Formats"
+.SH NAME
+systop.conf \- configuration for systop and systopd
+.SH SYNOPSIS
+.I /etc/systop/systop.conf
+.br
+.I $XDG_CONFIG_HOME/systop/systop.conf
+.SH DESCRIPTION
+Lines are \fBkey = value\fR. Blank lines are ignored, and \fB#\fR begins a
+comment when it starts a line or follows whitespace.
+.PP
+Files are read in the order above, each overriding the last, and command-line
+options override both. A malformed line produces a warning on stderr and is
+skipped; it never prevents startup, so a mistake in \fI/etc\fR cannot stop the
+monitor from running. Out-of-range values are clamped, also with a warning.
+.PP
+.B systopd \-\-dump\-config
+prints the effective configuration in this syntax, and its output can be saved
+directly as a configuration file.
+.SH SAMPLING
+.TP
+.B interval
+Seconds between samples. Range 0.05 to 3600, default 1.0.
+.IP
+With \fBadaptive_sampling\fR enabled, which is the default, this is the floor
+rather than a fixed rate: the fastest the collector will ever run.
+.TP
+.B adaptive_sampling
+Follow demand instead of sampling at a fixed rate. Default yes.
+.IP
+A fixed rate has to be set to the fastest any client might ever want, and is
+then paid for permanently: supporting a 0.1 second display means sampling ten
+times a second indefinitely, including when nothing is watching.
+.IP
+When enabled, the collector times incoming connections to infer how fast
+anything is actually reading, and samples between \fBinterval\fR and
+\fBidle_interval\fR accordingly. Client data is never read -- only the fact and
+timing of a connection -- so the socket remains strictly read-only and clients
+need no way to request a rate.
+.IP
+Measured on a five-GPU machine: about 0.13% of one core with nothing watching,
+against 2% for a fixed 0.1 second rate.
+.TP
+.B idle_interval
+Sample interval when nothing has read the socket recently, and the ceiling for
+adaptive sampling. Must not be faster than \fBinterval\fR. Default 2.0.
+Ignored when \fBadaptive_sampling\fR is off.
+.TP
+.B gpu_rescan
+Seconds between re-enumerating GPUs, picking up hotplug and driver reloads.
+Range 1 to 86400, default 30.
+.TP
+.B nice
+Scheduling priority, \-20 (highest) to 19 (lowest). Default 19, so the monitor
+does not compete with the work it measures. Lowering priority needs no
+privilege; raising it requires CAP_SYS_NICE and is otherwise ignored with a
+warning.
+.SH SOCKET
+.TP
+.B socket_enabled
+Whether to publish the snapshot socket. Default yes.
+.TP
+.B socket
+Path to the socket. Defaults to \fI/run/systop/systop.sock\fR for
+.BR systopd (8)
+and \fI$XDG_RUNTIME_DIR/systop.sock\fR for an interactive
+.BR systop (1).
+Must be shorter than 108 bytes, the kernel limit; a longer path disables the
+socket with a warning.
+.IP
+If \fBXDG_RUNTIME_DIR\fR is unset, the interactive socket is disabled rather
+than falling back to a predictable path in a shared directory.
+.TP
+.B socket_mode
+Octal permissions, default 0660. Connecting to a unix socket requires write
+permission, so a reader needs \fBrw\fR rather than \fBr\fR. 0666 would let any
+local user read metrics.
+.TP
+.B socket_group
+Group allowed to read metrics. Shipped as \fBadm\fR.
+.IP
+This must
+.B not
+be set to the \fBsystop\fR group. That group exists solely so the udev rule can
+grant the collector read access to the RAPL energy counter, and any member of
+it can read that counter directly, re-opening the PLATYPUS side channel
+(CVE\-2020\-8694). Reading metrics requires no such access, so the two are
+deliberately separate groups.
+.IP
+.B adm
+is the conventional Debian group for accounts permitted to read system logs and
+monitoring data. It carries no RAPL privilege, so adding a user to it in order
+to run \fBsystop\fR(1) is safe.
+.SH METRIC LOG
+.TP
+.B log
+Append each snapshot to a file, one minified JSON object per line. Default no.
+.IP
+A file rather than the journal: this is high-rate structured metric data, and
+journald is an event log that rate limits by default and is not intended to be
+queried as a time series.
+.TP
+.B log_path
+Destination. Defaults to \fI/var/log/systop/metrics.log\fR for the daemon and
+\fI$XDG_STATE_HOME/systop/metrics.log\fR for an interactive session, per the
+XDG Base Directory Specification, which places logs under state data.
+.TP
+.B log_interval
+Seconds between records, 0.1 to 60, default 1.0. Independent of \fBinterval\fR.
+.SH DATA SOURCES
+.TP
+.B source
+Where the interactive front end reads from: \fBauto\fR, \fBsocket\fR or
+\fBdirect\fR. Default auto. Only the collector can read the RAPL counter, so
+direct mode has no CPU package power.
+.TP
+.B interfaces
+Which interfaces to report: \fBphysical\fR (hardware-backed only), \fBall\fR
+(everything except loopback), or a comma-separated list of names. Default
+physical.
+.TP
+.B turbostat
+Legacy CPU power fallback: \fBauto\fR, \fBon\fR or \fBoff\fR. Default off.
+Used only when RAPL is unreadable, and never enabled automatically: it needs
+the kernel-version-specific linux-tools package and a passwordless sudo rule,
+both a far wider grant than the single-file udev rule RAPL requires.
+.SH DISPLAY
+These apply to
+.BR systop (1)
+only.
+.TP
+.B theme
+Colour theme by name; see \fBsystop \-\-list\-themes\fR. Default Mono.
+.TP
+.B panels
+Panels shown at startup: any of \fBgpu\fR, \fBcpu\fR, \fBram\fR, \fBnet\fR, or
+\fBall\fR / \fBnone\fR. Default all four.
+.TP
+.B min_width ", " min_height
+Minimum terminal size before the display is replaced by a resize prompt.
+Defaults 100 and 8.
+.SH COLOUR THRESHOLDS
+.TP
+.B busy_warn ", " busy_crit
+Percent utilisation at which bars turn amber, then red. Defaults 60 and 90.
+.TP
+.B temp_warn ", " temp_crit
+Degrees Celsius at which temperatures turn amber, then red. Defaults 70 and
+85. Raise these for parts that idle hot; datacentre GPUs commonly run above
+the defaults, where they would otherwise show as permanently critical.
+.PP
+If a warn threshold exceeds its matching critical threshold the two are
+swapped, with a warning, since the critical colour would otherwise be
+unreachable.
+.SH EXAMPLE
+.nf
+.RS
+# Sample fast, log slowly.
+interval = 0.25
+log = yes
+log_interval = 10
+
+# Datacentre GPUs idle hot.
+temp_warn = 85
+temp_crit = 100
+
+# Restrict metrics to one group.
+socket_mode = 0640
+socket_group = monitoring
+.RE
+.fi
+.SH SEE ALSO
+.BR systop (1),
+.BR systopd (8)
+.SH AUTHOR
+Robert P. Smith <tcclaviger@gmail.com>
