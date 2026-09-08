@@ -84,10 +84,11 @@ bool deps_report(const Config& cfg, bool daemon) {
                  power.rapl_path() + " exists but is not readable by this user",
                  "The kernel ships it mode 0400 to mitigate PLATYPUS "
                  "(CVE-2020-8694).\n"
-                 "       Install the shipped rule to grant the systop group read "
-                 "access:\n"
-                 "         sudo apt install systopd\n"
-                 "       then: sudo udevadm control --reload && sudo udevadm trigger "
+                 "       Install the service, which ships a udev rule granting the "
+                 "systop account read access:\n"
+                 "         sudo ./tools/install-local.sh\n"
+                 "       If the rule is already installed, reapply it with:\n"
+                 "         sudo udevadm control --reload && sudo udevadm trigger "
                  "--subsystem-match=powercap"});
             break;
         case RaplStatus::NoPackage:
