@@ -401,7 +401,7 @@ delay every other metric.
 measuring.
 
 **The daemon is unprivileged.** It runs as a dedicated account with an empty
-capability set under a sandboxed unit (`systemd-analyze security`: 0.9 SAFE,
+capability set under a sandboxed unit (`systemd-analyze security`: 1.1 OK,
 against 9.6 for the stock `ssh`, `cron` and `docker` units on the same
 machine).
 

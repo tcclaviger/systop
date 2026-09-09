@@ -22,7 +22,7 @@ Initial public release of the rewritten monitor.
   sudo rule. A shipped udev rule grants read access to the dedicated `systop`
   service account only.
 - Sandboxed systemd unit running as an unprivileged account with no
-  capabilities. `systemd-analyze security` scores it 0.9.
+  capabilities. `systemd-analyze security` scores it 1.1.
 - Configuration file at `/etc/systop/systop.conf`, overridden by a per-user
   file, plus a full command line for both binaries with `--help`,
   `--version`, `--check-deps`, and `--dump-config`.
@@ -55,5 +55,10 @@ Initial public release of the rewritten monitor.
   it.
 - `systopd --check-deps` always reported no GPUs because it enumerated devices
   without polling them.
+- The unit's seccomp filter denied `@privileged`, which contains `@chown`, so
+  the daemon could never hand the socket to `socket_group`. The socket stayed
+  `systop:systop` and members of `adm` could not read it. `@chown` is now
+  re-allowed; with no `CAP_CHOWN` the call remains bound by ordinary
+  permissions.
 
 [1.1.0]: https://github.com/tcclaviger/systop/releases/tag/v1.1.0

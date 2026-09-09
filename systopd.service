@@ -30,7 +30,8 @@ Group=systop
 # Changing a file's group to one the process does not belong to requires
 # CAP_CHOWN, and this daemon deliberately holds no capabilities at all.
 # Belonging to the target group makes the same chgrp an ordinary permitted
-# operation instead of a privileged one.
+# operation instead of a privileged one. The syscall itself must also be
+# allowed through the seccomp filter; see SystemCallFilter=@chown below.
 #
 # adm confers only the ability to read logs and monitoring data. It is
 # specifically NOT the systop group, which carries RAPL counter access.
@@ -129,6 +130,11 @@ SystemCallFilter=@system-service
 # daemon calls on itself to drop to nice 19. Denying it killed the process with
 # SIGSYS on startup.
 SystemCallFilter=~@privileged @obsolete @mount @swap @reboot @debug
+# @privileged contains @chown, and denying it silently broke the one chgrp the
+# daemon performs: handing the socket to socket_group. With no CAP_CHOWN the
+# call is still bound by ordinary permissions, so re-allowing it lets the
+# daemon change the group only on files it owns, and only to groups it is in.
+SystemCallFilter=@chown
 
 # A blocked syscall returns EPERM rather than raising SIGSYS. A monitor should
 # degrade when it meets an unexpected restriction, not die in a restart loop --
