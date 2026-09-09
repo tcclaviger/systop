@@ -260,14 +260,11 @@ const char* tristate_name(Tristate t) {
     }
 }
 
-std::string resolve_socket_path(bool daemon) {
-    if (daemon) return std::string(SYSTOP_RUNSTATEDIR) + "/systop/systop.sock";
-    // Interactive: keep the socket inside the caller's own runtime directory.
-    // Falling back to /tmp would mean a predictable, shared-directory path, so
-    // if XDG_RUNTIME_DIR is absent we return "" and the socket stays off.
-    const char* xdg = getenv("XDG_RUNTIME_DIR");
-    if (xdg && *xdg == '/') return std::string(xdg) + "/systop.sock";
-    return {};
+std::string resolve_socket_path() {
+    // One path for both binaries. The daemon publishes here and the interactive
+    // client reads from here; the client never serves a socket of its own, so a
+    // per-user default would only make the two disagree.
+    return std::string(SYSTOP_RUNSTATEDIR) + "/systop/systop.sock";
 }
 
 void apply_scheduling(Config& cfg) {
@@ -452,10 +449,8 @@ void print_usage_tui(const char* argv0) {
     printf("      --log              write one JSON line per sample to a log file\n");
     printf("      --log-path FILE    log destination (implies --log)\n");
     printf("      --log-interval SEC how often to log, 0.1 to 60 (default 1.0)\n");
-    printf("  -s, --socket PATH      serve JSON on this unix socket\n");
-    printf("      --socket-mode MODE octal permissions for the socket (default 0660)\n");
-    printf("      --socket-group GRP group to own the socket\n");
-    printf("      --no-socket        do not create a socket\n");
+    printf("  -s, --socket PATH      collector socket to read from\n");
+    printf("                           (default /run/systop/systop.sock)\n");
     printf("      --list-themes      list available themes and exit\n");
     printf("      --check-deps       report optional runtime dependencies and exit\n");
     printf("      --dump-config      print the effective configuration and exit\n");
@@ -552,7 +547,7 @@ CliResult config_parse_cli(Config& cfg, int argc, char** argv, bool daemon) {
         if (a == "--check-deps")  { want_deps = true;  continue; }
         if (a == "--dump-config") { want_dump = true;  continue; }
         if (a == "--list-themes" && !daemon) { want_themes = true; continue; }
-        if (a == "--no-socket") {
+        if (a == "--no-socket" && daemon) {
             cfg.socket_enabled = false;
             cfg.cli.socket_enabled = true;
             continue;
@@ -564,8 +559,8 @@ CliResult config_parse_cli(Config& cfg, int argc, char** argv, bool daemon) {
         else if (a == "-p" || a == "--panels")       { if (!(v = value("--panels"))) return res;         apply_kv(cfg, "panels", v, "", true); }
         else if (a == "-n" || a == "--interfaces")   { if (!(v = value("--interfaces"))) return res;     apply_kv(cfg, "interfaces", v, "", true); }
         else if (a == "-s" || a == "--socket")       { if (!(v = value("--socket"))) return res;         apply_kv(cfg, "socket", v, "", true); cfg.socket_enabled = true; cfg.cli.socket_enabled = true; }
-        else if (a == "--socket-mode")               { if (!(v = value("--socket-mode"))) return res;    apply_kv(cfg, "socket_mode", v, "", true); }
-        else if (a == "--socket-group")              { if (!(v = value("--socket-group"))) return res;   apply_kv(cfg, "socket_group", v, "", true); }
+        else if (a == "--socket-mode" && daemon)     { if (!(v = value("--socket-mode"))) return res;    apply_kv(cfg, "socket_mode", v, "", true); }
+        else if (a == "--socket-group" && daemon)    { if (!(v = value("--socket-group"))) return res;   apply_kv(cfg, "socket_group", v, "", true); }
         else if (a == "--turbostat")                 { if (!(v = value("--turbostat"))) return res;      apply_kv(cfg, "turbostat", v, "", true); }
         else if (a == "--min-width" && !daemon)      { if (!(v = value("--min-width"))) return res;      apply_kv(cfg, "min_width", v, "", true); }
         else if (a == "--source" && !daemon)         { if (!(v = value("--source"))) return res;         apply_kv(cfg, "source", v, "", true); }
@@ -583,14 +578,8 @@ CliResult config_parse_cli(Config& cfg, int argc, char** argv, bool daemon) {
 
     config_validate(cfg);
 
-    if (cfg.socket_enabled && cfg.socket_path.empty()) {
-        cfg.socket_path = resolve_socket_path(daemon);
-        if (cfg.socket_path.empty()) {
-            warn(cfg, "", "XDG_RUNTIME_DIR is not set, socket disabled "
-                          "(pass --socket PATH to choose one explicitly)");
-            cfg.socket_enabled = false;
-        }
-    }
+    if (cfg.socket_enabled && cfg.socket_path.empty())
+        cfg.socket_path = resolve_socket_path();
 
     if (cfg.log_enabled && cfg.log_path.empty()) {
         cfg.log_path = resolve_log_path(daemon);

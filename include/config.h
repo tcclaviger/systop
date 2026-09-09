@@ -121,12 +121,9 @@ struct CliResult {
     int exit_code = 0;
 };
 
-// Default per-binary socket path.
-//   daemon    -> <runstatedir>/systop/systop.sock  (system-wide, group readable)
-//   interactive -> $XDG_RUNTIME_DIR/systop.sock    (per user, private)
-// Returns an empty string when no safe location exists; the caller should then
-// disable the socket rather than fall back to a world-writable /tmp path.
-std::string resolve_socket_path(bool daemon);
+// Default socket path, <runstatedir>/systop/systop.sock. The same for both
+// binaries: the daemon publishes there and the interactive client reads there.
+std::string resolve_socket_path();
 
 // Default metric log path.
 //   daemon      -> /var/log/systop/metrics.log

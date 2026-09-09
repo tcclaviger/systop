@@ -65,15 +65,12 @@ warning.
 Whether to publish the snapshot socket. Default yes.
 .TP
 .B socket
-Path to the socket. Defaults to \fI/run/systop/systop.sock\fR for
+Path to the socket. Default \fI/run/systop/systop.sock\fR.
 .BR systopd (8)
-and \fI$XDG_RUNTIME_DIR/systop.sock\fR for an interactive
-.BR systop (1).
-Must be shorter than 108 bytes, the kernel limit; a longer path disables the
-socket with a warning.
-.IP
-If \fBXDG_RUNTIME_DIR\fR is unset, the interactive socket is disabled rather
-than falling back to a predictable path in a shared directory.
+publishes there and
+.BR systop (1)
+reads from there, so the same setting serves both. Must be shorter than 108
+bytes, the kernel limit; a longer path disables the socket with a warning.
 .TP
 .B socket_mode
 Octal permissions, default 0660. Connecting to a unix socket requires write

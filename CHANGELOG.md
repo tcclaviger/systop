@@ -60,5 +60,11 @@ Initial public release of the rewritten monitor.
   `systop:systop` and members of `adm` could not read it. `@chown` is now
   re-allowed; with no `CAP_CHOWN` the call remains bound by ordinary
   permissions.
+- `systop` defaulted to `$XDG_RUNTIME_DIR/systop.sock`, a leftover from when
+  it served its own socket, while `systopd` publishes at
+  `/run/systop/systop.sock`. A plain `systop` therefore never found the
+  collector and silently fell back to direct mode. Both now default to the
+  same path. The daemon-only `--socket-mode`, `--socket-group` and
+  `--no-socket` flags are no longer accepted by `systop`.
 
 [1.1.0]: https://github.com/tcclaviger/systop/releases/tag/v1.1.0

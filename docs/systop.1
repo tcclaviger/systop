@@ -119,8 +119,8 @@ System-wide configuration.
 Per-user configuration, overriding the above. Falls back to
 \fI~/.config/systop/systop.conf\fR.
 .TP
-.I $XDG_RUNTIME_DIR/systop.sock
-Socket used when an interactive systop serves its own snapshot.
+.I /run/systop/systop.sock
+The collector socket read by default. Override with \fB\-\-socket\fR.
 .SH EXIT STATUS
 .TP
 .B 0
