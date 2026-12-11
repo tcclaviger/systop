@@ -246,6 +246,7 @@ public:
 
             device.hwmon_path = find_hwmon(device_dir);
             device.pci_bdf = resolve_bdf(device_dir);
+            device.pci_id = read_pci_id(device_dir);
             classify_memory(device, device_dir);
             build_paths(device, device_dir);
             found.emplace_back(index, std::move(device));
@@ -268,6 +269,7 @@ public:
             s.name = device.marketing_name;
             s.valid = !device.hwmon_path.empty();
             s.mem_model = device.mem_model;
+            s.integrated = device.integrated;
 
             const GpuDevice::Paths& p = device.paths;
             s.usage = static_cast<int>(cache_.read_int(p.busy, 0));
@@ -289,6 +291,10 @@ private:
     sysfs::Roots roots_;
     sysfs::CachedReader cache_;
     bool names_loaded_ = false;
+    // Keyed by lower-case PCI address. Kept for the life of the backend so
+    // names survive re-detection, which rebuilds every GpuDevice.
+    std::unordered_map<std::string, std::string> name_by_bus_;
+    std::unordered_map<std::string, std::string> pci_name_by_id_;
 
     // The device's PCI address, used to correlate against KFD topology and
     // rocm-smi.
@@ -362,8 +368,17 @@ private:
             device.mem_model = (shared && kfd.simd_count > kApuSimdThreshold)
                                    ? MemoryModel::Unified
                                    : MemoryModel::Discrete;
+            // The disagreement itself says the GPU has no memory of its own,
+            // whatever its compute width.
+            device.integrated = shared;
             return;
         }
+
+        // Without KFD: amdgpu publishes mem_info_vram_vendor only when the
+        // firmware names a memory vendor, which a card with its own VRAM
+        // chips does and an integrated part has no reason to.
+        device.integrated = vram_total > 0 &&
+                            !sysfs::exists(device_dir + "/mem_info_vram_vendor");
 
         // KFD unavailable, so compute width is unknown and an APU cannot be
         // told from a display iGPU. The carve-out is reported, which is what
@@ -465,9 +480,93 @@ private:
     // orderings disagree and every name lands on the wrong card. Both the bus
     // address and the name are requested in one invocation so they can be
     // correlated by PCI address, which is stable and unambiguous.
+    //
+    // detect() re-runs on every rescan and rebuilds the device list, so the
+    // names are cached here and re-applied each time. Applying them only on
+    // the first call left every card nameless after the first rescan.
+    //
+    // rocm-smi cannot work inside the shipped unit: PrivateDevices hides
+    // /dev/kfd and /dev/dri, so under systopd it returns nothing. Any card it
+    // did not name falls back to the PCI ID database, a plain file read that
+    // needs no device access and no subprocess.
     void load_marketing_names(std::vector<GpuDevice>& devices) {
-        if (names_loaded_) return;
-        names_loaded_ = true;
+        if (!names_loaded_) {
+            names_loaded_ = true;
+            query_marketing_names();
+        }
+        for (GpuDevice& device : devices) {
+            auto it = name_by_bus_.find(to_lower(device.pci_bdf));
+            if (it != name_by_bus_.end()) {
+                device.marketing_name = it->second;
+                continue;
+            }
+            device.marketing_name = pci_ids_name(device.pci_id);
+        }
+    }
+
+    // "0x1002" + "0x7551" -> "1002:7551"; empty if either is unreadable.
+    static std::string read_pci_id(const std::string& device_dir) {
+        std::string vendor = to_lower(sysfs::read_file(device_dir + "/vendor"));
+        std::string device = to_lower(sysfs::read_file(device_dir + "/device"));
+        if (vendor.rfind("0x", 0) == 0) vendor.erase(0, 2);
+        if (device.rfind("0x", 0) == 0) device.erase(0, 2);
+        if (vendor.size() != 4 || device.size() != 4) return {};
+        return vendor + ":" + device;
+    }
+
+    // Device name from pci.ids, cached per ID. Entries read like
+    // "Navi 48 [Radeon AI PRO R9700]"; the bracketed part is the product name
+    // and the rest a silicon code name, so the bracket is preferred.
+    std::string pci_ids_name(const std::string& pci_id) {
+        if (pci_id.empty()) return {};
+        auto cached = pci_name_by_id_.find(pci_id);
+        if (cached != pci_name_by_id_.end()) return cached->second;
+
+        std::string name = lookup_pci_ids(pci_id);
+        const size_t open = name.rfind('[');
+        const size_t close = name.rfind(']');
+        if (open != std::string::npos && close != std::string::npos && close > open + 1)
+            name = name.substr(open + 1, close - open - 1);
+        pci_name_by_id_[pci_id] = name;
+        return name;
+    }
+
+    static std::string lookup_pci_ids(const std::string& pci_id) {
+        static constexpr const char* kPciIds[] = {
+            "/usr/share/hwdata/pci.ids",
+            "/usr/share/misc/pci.ids",
+            "/usr/share/pci.ids",
+        };
+        const std::string vendor = pci_id.substr(0, 4);
+        const std::string device = pci_id.substr(5, 4);
+
+        for (const char* path : kPciIds) {
+            FILE* f = fopen(path, "re");
+            if (!f) continue;
+            char line[512];
+            bool in_vendor = false;
+            std::string found;
+            while (fgets(line, sizeof(line), f)) {
+                if (line[0] == '#' || line[0] == '\n') continue;
+                if (line[0] != '\t') {
+                    // A new top-level vendor (or class) line ends the section.
+                    if (in_vendor) break;
+                    in_vendor = strncmp(line, vendor.c_str(), 4) == 0 && line[4] == ' ';
+                    continue;
+                }
+                if (!in_vendor || line[1] == '\t') continue;  // skip subsystems
+                if (strncmp(line + 1, device.c_str(), 4) == 0 && line[5] == ' ') {
+                    found = trim_value(line + 6);
+                    break;
+                }
+            }
+            fclose(f);
+            if (!found.empty()) return found;
+        }
+        return {};
+    }
+
+    void query_marketing_names() {
 
         FILE* pipe = popen("rocm-smi --showbus --showproductname 2>/dev/null", "r");
         if (!pipe) return;
@@ -495,16 +594,10 @@ private:
         pclose(pipe);
 
         // rocm-smi prints the bus address upper case; sysfs uses lower case.
-        std::unordered_map<std::string, std::string> name_by_bus;
         for (const auto& [ordinal, bus] : bus_by_ordinal) {
             auto it = name_by_ordinal.find(ordinal);
             if (it != name_by_ordinal.end() && !it->second.empty())
-                name_by_bus[to_lower(bus)] = it->second;
-        }
-
-        for (GpuDevice& device : devices) {
-            auto it = name_by_bus.find(to_lower(device.pci_bdf));
-            if (it != name_by_bus.end()) device.marketing_name = it->second;
+                name_by_bus_[to_lower(bus)] = it->second;
         }
     }
 

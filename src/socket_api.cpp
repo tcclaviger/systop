@@ -291,6 +291,9 @@ void SocketApi::build_json(const GpuMonitor& gpu, const CpuMonitor& cpu,
         append_int_field(out, "gtt_used_bytes", g.gtt_used_bytes);
         out += ',';
         append_int_field(out, "gtt_total_bytes", g.gtt_total_bytes);
+        out += ',';
+        append_key(out, "integrated");
+        out += g.integrated ? "true" : "false";
 
         // Names the sensors this card does not have.
         //

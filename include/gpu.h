@@ -47,6 +47,10 @@ struct GpuStats {
     // memory, on Unified the shared pool. carve_* and gtt_* keep the breakdown
     // so a detail line can show both on a unified part.
     MemoryModel mem_model = MemoryModel::Discrete;
+    // Built into the CPU package rather than a card with its own memory. Every
+    // Unified part is integrated, but a display iGPU is integrated while still
+    // reporting only its carve-out (Discrete), and spills into GTT beyond it.
+    bool integrated = false;
     int64_t pool_used_bytes = 0;
     int64_t pool_total_bytes = 0;
     int mem_percent = 0;
@@ -75,7 +79,9 @@ struct GpuDevice {
     std::string hwmon_path;  // .../hwmon/hwmonN, may be empty
     std::string pci_bdf;     // 0000:07:00.0
     std::string marketing_name;
+    std::string pci_id;      // "1002:7551", lower-case hex, for pci.ids
     MemoryModel mem_model = MemoryModel::Discrete;
+    bool integrated = false;
     // Pool size from an authoritative source (KFD) where available; zero means
     // fall back to the sysfs figures.
     int64_t kfd_pool_bytes = 0;

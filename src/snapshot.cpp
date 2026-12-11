@@ -266,6 +266,7 @@ private:
             if (k == "vram_total_bytes") return read_int64(g.carve_total_bytes);
             if (k == "gtt_used_bytes") return read_int64(g.gtt_used_bytes);
             if (k == "gtt_total_bytes") return read_int64(g.gtt_total_bytes);
+            if (k == "integrated") return parse_bool(g.integrated);
             if (k == "absent") {
                 return parse_array([&]() {
                     std::string name;

@@ -1,0 +1,19 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "systop contributors"
+            }
+        ],
+        "Category": "System Information",
+        "Description": "CPU, GPU, memory and network from the systopd collector",
+        "Icon": "utilities-system-monitor",
+        "Id": "org.kde.plasma.systop",
+        "License": "GPL-2.0-or-later",
+        "Name": "systop",
+        "Version": "1.0",
+        "Website": "https://github.com/tcclaviger/systop"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}
