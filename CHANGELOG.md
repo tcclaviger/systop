@@ -5,6 +5,27 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- KDE Plasma 6 widget in `plasma/`, installed per user with
+  `tools/install-plasmoid.sh`. It reads the collector socket and shows CPU,
+  GPU, memory and network on the desktop or as a compact panel readout.
+- `integrated` on each `gpu[]` entry of the socket schema. It marks a GPU that
+  belongs to the CPU package, including a display iGPU that reports only its
+  carve-out but allocates beyond it through GTT.
+
+### Fixed
+
+- GPU marketing names disappeared after the first periodic rescan, in both
+  `systopd` and direct mode. They were applied to the device list only once,
+  and every rescan rebuilds that list.
+- `systopd` never had GPU names: `rocm-smi` cannot see the devices inside its
+  sandboxed unit. Names now fall back to the PCI ID database.
+- The schema documented `cpu.cores[]` as per thread. It is per physical core,
+  with SMT siblings averaged.
+
 ## [1.1.0] - 2026-09-08
 
 Initial public release of the rewritten monitor.

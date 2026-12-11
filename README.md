@@ -332,7 +332,7 @@ card's `absent` list. Check `absent` before treating a zero as a reading.
 | `sclk_mhz`, `mclk_mhz` | int | Core and memory clock, MHz |
 | `power_avg_w`, `power_cap_w` | int | Draw and cap, watts |
 | `fan_rpm`, `fan_percent` | int | Fan speed |
-| `name` | string | Marketing name from `rocm-smi`; empty if unavailable |
+| `name` | string | Marketing name from `rocm-smi`, else the product name from the PCI ID database (`pci.ids`); empty if neither has it |
 | `power_level` | string | amdgpu performance level, e.g. `auto`; empty if unavailable |
 | `vendor` | string | `amd` |
 | `mem_model` | string | `discrete` or `unified` |
@@ -340,6 +340,7 @@ card's `absent` list. Check `absent` before treating a zero as a reading.
 | `pool_used_bytes`, `pool_total_bytes` | int | The pool the GPU can actually use, exact bytes. Same as `mem_*_mb` without rounding |
 | `vram_used_bytes`, `vram_total_bytes` | int | What the driver calls VRAM. On unified parts this is only the firmware carve-out |
 | `gtt_used_bytes`, `gtt_total_bytes` | int | System memory the GPU can address through GTT |
+| `integrated` | bool | Part of the CPU package rather than a card with its own memory. True for every `unified` GPU, and also for a display iGPU, which keeps `mem_model` `discrete` and reports only its carve-out but allocates beyond it through GTT |
 | `absent` | array of string | Names of sensor keys this card does not have. Their numeric fields read `0` |
 
 **`cpu`**
@@ -352,7 +353,7 @@ card's `absent` list. Check `absent` before treating a zero as a reading.
 | `ccd1_temp`, `ccd2_temp` | int | First two CCD sensors on AMD parts. Kept for compatibility; `zones` is the general form |
 | `core_count`, `thread_count` | int | Physical cores and hardware threads |
 | `zones[]` | array | Every temperature zone the driver labels: `{"label": "Tccd1", "celsius": 70}` |
-| `cores[]` | array | Per thread: `core_id`, `busy_percent`, `freq_mhz` |
+| `cores[]` | array | Per physical core, SMT siblings combined: `core_id` (the kernel's numbering, which may have gaps between CCDs), `busy_percent`, `freq_mhz` |
 
 **`memory`**
 
@@ -389,6 +390,27 @@ collector appends the same object to `/var/log/systop/metrics.log`, one line
 per record, at `log_interval` seconds. The file is `systop:adm` mode `0640`
 and rotated by logrotate. See `systop.conf(5)`.
 
+### KDE Plasma widget
+
+`plasma/org.kde.plasma.systop` is a Plasma 6 widget that reads the socket
+with the access rules above. On the desktop it shows bars for CPU load (one per
+physical core), temperature zones and package power, plus utilisation, memory,
+temperatures, power and fan for each GPU, then RAM, swap and per-interface
+throughput. A display iGPU is shown with everything it holds, carve-out plus
+GTT, against the GTT aperture, since a full carve-out only means it has started
+using system RAM. In a panel it shows a compact `C 4%  M 53%  G 98%` readout that
+expands on click.
+
+```bash
+./tools/install-plasmoid.sh      # per user, no root; reruns upgrade it
+```
+
+Then right-click the desktop → **Add Widgets…** → **systop**. The socket
+path, refresh interval, per-core bars and the interface filter are in the
+widget's settings. It needs `python3`, which it uses to connect to the socket,
+because QML has no unix-socket client. If `systopd` is down or your user is not
+in `adm`, the widget says which.
+
 ## Design notes
 
 **GPU polling is asynchronous.** `amdgpu` reads stall unpredictably when a card
@@ -413,7 +435,10 @@ roughly 2× — the difference being a second process and polling five GPUs.
 
 AMD GPUs via the `amdgpu` sysfs interface, discrete and integrated. Any GPU
 exposing `gpu_busy_percent` is detected. `rocm-smi` is optional and used only
-once at startup for marketing names.
+once at startup for marketing names. It cannot reach the GPU devices inside the
+shipped `systopd` unit, so there names come from the PCI ID database
+(`hwdata`/`pciutils`) instead, which gives the product name, for example
+`Radeon AI PRO R9700`.
 
 GPU collection sits behind a vendor backend interface, so an NVIDIA backend can
 be added without touching the rest. It is not implemented yet.

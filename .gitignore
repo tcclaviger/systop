@@ -38,3 +38,15 @@
 !tools/
 !tools/install-local.sh
 !tools/uninstall-local.sh
+!tools/install-plasmoid.sh
+
+# KDE Plasma 6 widget
+!plasma/
+!plasma/org.kde.plasma.systop/
+!plasma/org.kde.plasma.systop/metadata.json
+!plasma/org.kde.plasma.systop/contents/
+!plasma/org.kde.plasma.systop/contents/config/
+!plasma/org.kde.plasma.systop/contents/config/*.xml
+!plasma/org.kde.plasma.systop/contents/config/*.qml
+!plasma/org.kde.plasma.systop/contents/ui/
+!plasma/org.kde.plasma.systop/contents/ui/*.qml
